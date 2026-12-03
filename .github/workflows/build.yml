@@ -1,4 +1,4 @@
-name: Subway Surfers 1.105.0 - APK vers projet Unity 6000.6.11f1 (AssetRipper) + lien gofile
+name: Subway Surfers 1.105.0 - APK vers projet Unity 2018 (AssetRipper) + lien gofile
 
 on:
   workflow_dispatch:
@@ -9,10 +9,18 @@ on:
         default: "https://archive.org/download/sybo-subway-surf-android/086%20Subway%20Surfers%202014%201.105.0%20%281200%29.zip"
         type: string
       unity_version:
-        description: "Version de l'éditeur Unity visée (image Docker essayée en premier)"
+        description: "Version EXACTE de ton éditeur 2018 (ex. 2018.4.36f1) : sert aux DLL de référence et à ProjectVersion.txt"
         required: false
-        default: "6000.6.11f1"
+        default: "2018.4.36f1"
         type: string
+      net4x:
+        description: "Ton projet est en Scripting Runtime .NET 4.x Equivalent (sinon .NET 3.5, défaut de 2018)"
+        type: boolean
+        default: false
+      disable_android_plugins:
+        description: "Sortir Assets/Plugins/Android du projet (erreurs Android SDK dans la console)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -449,6 +457,8 @@ jobs:
 
     env:
       UNITY_VERSION: ${{ inputs.unity_version }}
+      NET4X: ${{ inputs.net4x && '1' || '0' }}
+      DISABLE_ANDROID: ${{ inputs.disable_android_plugins && '1' || '0' }}
 
     steps:
       - name: Libérer de l'espace disque (on garde dotnet pour Roslyn)
@@ -540,6 +550,31 @@ jobs:
           if longest and longest[0][0] > 200:
               print("::warning::Chemins > 200 caractères : décompresse le zip dans un dossier court (ex. C:\\U)")
           PY
+
+      - name: Plugins Android (diagnostic, désactivation optionnelle)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== Plugins natifs du projet ==="
+          for D in Android iOS WebGL; do
+            P=src/ExportedProject/Assets/Plugins/$D
+            if [ -d "$P" ]; then
+              echo "--- Plugins/$D ($(find "$P" -type f ! -name '*.meta' | wc -l) fichiers)"
+              find "$P" -type f ! -name '*.meta' | head -n 30
+            fi
+          done
+
+          if [ "${DISABLE_ANDROID:-0}" = "1" ] && [ -d src/ExportedProject/Assets/Plugins/Android ]; then
+            mkdir -p src/ExportedProject/_DisabledPlugins
+            mv src/ExportedProject/Assets/Plugins/Android src/ExportedProject/_DisabledPlugins/Android
+            if [ -f src/ExportedProject/Assets/Plugins/Android.meta ]; then
+              mv src/ExportedProject/Assets/Plugins/Android.meta src/ExportedProject/_DisabledPlugins/Android.meta
+            fi
+            echo "Plugins/Android déplacé hors de Assets (dossier _DisabledPlugins/Android)"
+          else
+            echo "Plugins/Android laissé en place"
+          fi
 
       - name: Retirer l'éventuel BOM des scripts C#
         run: |
@@ -853,39 +888,6 @@ jobs:
 
           grep -rn 'CaptureScreenshot' src/ExportedProject/Assets --include=*.cs || true
 
-      - name: Correctif UnityWebRequest.isError (CS1061)
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import glob, re
-
-          root = "src/ExportedProject/Assets"
-          pat = re.compile(r'\b([A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*)\.isError\b')
-
-          def rep(m):
-              v = m.group(1)
-              return ("(" + v + ".result == UnityWebRequest.Result.ConnectionError || "
-                      + v + ".result == UnityWebRequest.Result.ProtocolError)")
-
-          n = 0
-          for p in glob.glob(root + "/**/*.cs", recursive=True):
-              try:
-                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
-              except Exception:
-                  continue
-              if "UnityWebRequest" not in s or ".isError" not in s:
-                  continue
-              s2 = pat.sub(rep, s)
-              if s2 != s:
-                  with open(p, "w", encoding="utf-8") as f:
-                      f.write(s2)
-                  n += 1
-                  print("Corrigé :", p)
-          print("Fichiers corrigés (isError) :", n)
-          PY
-
       - name: Correctif FacebookSession.GetState (Enum.Parse sur chaîne vide)
         shell: bash
         run: |
@@ -932,32 +934,6 @@ jobs:
               print(p, ":", n, "Enum.Parse remplacés")
           PY
 
-      - name: Correctif XRDevice.model (CS0117)
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import glob, re
-
-          root = "src/ExportedProject/Assets"
-          pat = re.compile(r'(?:UnityEngine\.XR\.)?\bXRDevice\.model\b')
-
-          n = 0
-          for p in glob.glob(root + "/**/*.cs", recursive=True):
-              try:
-                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
-              except Exception:
-                  continue
-              s2 = pat.sub('""', s)
-              if s2 != s:
-                  with open(p, "w", encoding="utf-8") as f:
-                      f.write(s2)
-                  n += 1
-                  print("Corrigé :", p)
-          print("Fichiers corrigés (XRDevice.model) :", n)
-          PY
-
       - name: Correctif NaughtyAttributes.Editor / EnumButtonSelect (CS0234 / CS0246)
         shell: bash
         run: |
@@ -986,39 +962,6 @@ jobs:
                   n += 1
                   print("Corrigé :", p)
           print("Fichiers corrigés (NaughtyAttributes.Editor / EnumButtonSelect) :", n)
-          PY
-
-      - name: Correctif GUILayer supprimé (CS0619 / CS1503)
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import glob, re
-
-          root = "src/ExportedProject/Assets"
-          # Lignes du type : Object.Destroy(component.GetComponent<GUILayer>());
-          pat = re.compile(
-              r'^[ \t]*(?:UnityEngine\.)?(?:Object\.)?Destroy\([^;\n]*\bGUILayer\b[^;\n]*\)\s*;[ \t]*\r?\n',
-              re.M)
-
-          n = 0
-          for p in glob.glob(root + "/**/*.cs", recursive=True):
-              try:
-                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
-              except Exception:
-                  continue
-              if "GUILayer" not in s:
-                  continue
-              s2 = pat.sub("", s)
-              if s2 != s:
-                  with open(p, "w", encoding="utf-8") as f:
-                      f.write(s2)
-                  n += 1
-                  print("Corrigé :", p)
-              if "GUILayer" in s2:
-                  print("::warning::GUILayer encore présent dans", p)
-          print("Fichiers corrigés (GUILayer) :", n)
           PY
 
       - name: Correctif ParticleAnimator / ParticleRenderer supprimés (CS0246)
@@ -1098,8 +1041,8 @@ jobs:
 
           start = m.end()
           pat = re.compile(
-              r"(^[ \t]*(?:(?:public|private|protected|internal|static|readonly)[ \t]+)*"
-              r"[\w.<>\[\]]+[ \t]+\w+[ \t]*=)"
+              r"(^[ \t]*(?:(?:public|private|protected|internal|static|readonly)[ \t]+)*)"
+              r"([\w.<>\[\]]+)([ \t]+\w+[ \t]*=)"
               r"[^;{}]*\bTime\.(?:realtimeSinceStartup|time|unscaledTime|deltaTime|fixedTime)\b[^;{}]*;",
               re.M)
 
@@ -1109,7 +1052,7 @@ jobs:
               if seg.count("{") - seg.count("}") != 0:
                   continue  # variable locale dans une méthode : on ne touche pas
               out.append(s[last:mm.start()])
-              out.append(mm.group(1) + " default;")
+              out.append(mm.group(1) + mm.group(2) + mm.group(3) + " default(" + mm.group(2) + ");")
               last = mm.end()
               n += 1
               print("Initialiseur de champ neutralisé :", mm.group(0).strip())
@@ -1265,11 +1208,185 @@ jobs:
                   src[ln - 1] = s
               open(path, "w", encoding="utf-8").write("\n".join(src))
 
+          # ---- CS0136 : variable locale qui masque un nom d'une portée englobante ----
+          p_scope = re.compile(
+              r"(Assets/[^()\n]+\.cs)\((\d+),(\d+)\): error CS0136: A local (?:variable )?(?:or parameter )?named [`']?(\w+)[`']? cannot be declared")
+
+          def mask_text(t):
+              out = list(t)
+              n = len(t)
+              i = 0
+              while i < n:
+                  c = t[i]
+                  if c == "/" and i + 1 < n and t[i + 1] == "/":
+                      j = t.find("\n", i)
+                      j = n if j == -1 else j
+                      for k in range(i, j):
+                          out[k] = " "
+                      i = j
+                  elif c == "/" and i + 1 < n and t[i + 1] == "*":
+                      j = t.find("*/", i + 2)
+                      j = n if j == -1 else j + 2
+                      for k in range(i, j):
+                          if t[k] != "\n":
+                              out[k] = " "
+                      i = j
+                  elif c == '"':
+                      verbatim = i > 0 and t[i - 1] == "@"
+                      j = i + 1
+                      while j < n:
+                          if verbatim:
+                              if t[j] == '"':
+                                  if j + 1 < n and t[j + 1] == '"':
+                                      j += 2
+                                      continue
+                                  break
+                          elif t[j] == "\\":
+                              j += 2
+                              continue
+                          elif t[j] == '"' or t[j] == "\n":
+                              break
+                          j += 1
+                      for k in range(i + 1, min(j, n)):
+                          if t[k] != "\n":
+                              out[k] = " "
+                      i = j + 1
+                  elif c == "'":
+                      j = i + 1
+                      while j < n and t[j] != "'":
+                          j += 2 if t[j] == "\\" else 1
+                      for k in range(i + 1, min(j, n)):
+                          out[k] = " "
+                      i = j + 1
+                  else:
+                      i += 1
+              return "".join(out)
+
+          def match_close(m, i):
+              o = m[i]
+              c = {"{": "}", "(": ")", "[": "]"}[o]
+              d = 0
+              for j in range(i, len(m)):
+                  if m[j] == o:
+                      d += 1
+                  elif m[j] == c:
+                      d -= 1
+                      if d == 0:
+                          return j
+              return len(m) - 1
+
+          def enclosing_open(m, i, o):
+              c = {"{": "}", "(": ")"}[o]
+              d = 0
+              for j in range(i - 1, -1, -1):
+                  if m[j] == c:
+                      d += 1
+                  elif m[j] == o:
+                      if d == 0:
+                          return j
+                      d -= 1
+              return -1
+
+          def stmt_end(m, i):
+              while i < len(m) and m[i].isspace():
+                  i += 1
+              if i < len(m) and m[i] == "{":
+                  return match_close(m, i) + 1
+              d = 0
+              while i < len(m):
+                  ch = m[i]
+                  if ch in "({[":
+                      d += 1
+                  elif ch in ")}]":
+                      d -= 1
+                  elif ch == ";" and d <= 0:
+                      return i + 1
+                  i += 1
+              return len(m)
+
+          def lambda_end(m, i):
+              while i < len(m) and m[i].isspace():
+                  i += 1
+              if i < len(m) and m[i] == "{":
+                  return match_close(m, i) + 1
+              d = 0
+              while i < len(m):
+                  ch = m[i]
+                  if ch in "({[":
+                      d += 1
+                  elif ch in ")}]":
+                      if d == 0:
+                          return i
+                      d -= 1
+                  elif ch in ";," and d == 0:
+                      return i
+                  i += 1
+              return len(m)
+
+          def scope_of(m, idx, name):
+              arrow = re.match(r"\s*=>", m[idx + len(name):])
+              if arrow:
+                  return idx, lambda_end(m, idx + len(name) + arrow.end())
+              po = enclosing_open(m, idx, "(")
+              if po != -1:
+                  if re.search(r"\b(?:foreach|for|using|catch|fixed)\s*$", m[:po]):
+                      return po, stmt_end(m, match_close(m, po) + 1)
+                  pc = match_close(m, po)
+                  arrow = re.match(r"\s*=>", m[pc + 1:])
+                  if arrow:
+                      return idx, lambda_end(m, pc + 1 + arrow.end())
+              bo = enclosing_open(m, idx, "{")
+              if bo == -1:
+                  return idx, len(m)
+              return idx, match_close(m, bo) + 1
+
+          def fix_shadow(t, line, col, name):
+              lines = t.split("\n")
+              if line - 1 >= len(lines):
+                  return t, False
+              pos = sum(len(x) + 1 for x in lines[:line - 1]) + (col - 1)
+              if t[pos:pos + len(name)] != name:
+                  hit = re.search(r"(?<![\w.])" + re.escape(name) + r"\b", lines[line - 1][max(0, col - 1):])
+                  if not hit:
+                      return t, False
+                  pos = sum(len(x) + 1 for x in lines[:line - 1]) + max(0, col - 1) + hit.start()
+              m = mask_text(t)
+              s, e = scope_of(m, pos, name)
+              new = name + "_ci"
+              while re.search(r"\b" + re.escape(new) + r"\b", t):
+                  new += "x"
+              out, last, n = [], 0, 0
+              for hit in re.finditer(r"(?<![\w.@])" + re.escape(name) + r"\b", m[s:e]):
+                  a = s + hit.start()
+                  out.append(t[last:a])
+                  out.append(new)
+                  last = a + len(name)
+                  n += 1
+              out.append(t[last:])
+              return "".join(out), n > 0
+
+          by_file = {}
+          for f, l, c, name in p_scope.findall(log):
+              by_file.setdefault(f, []).append((int(l), int(c), name))
+
+          for f, items in by_file.items():
+              path = "src/ExportedProject/" + f
+              if not os.path.exists(path):
+                  continue
+              t = open(path, encoding="utf-8", errors="replace").read()
+              for l, c, name in sorted(set(items), reverse=True):
+                  t, ok = fix_shadow(t, l, c, name)
+                  if ok:
+                      changed += 1
+                      print("CS0136 corrigé :", f, "(%d,%d)" % (l, c), name, "->", name + "_ci")
+              open(path, "w", encoding="utf-8").write(t)
+
+
           print("Corrections appliquées :", changed)
           sys.exit(0 if changed else 1)
           PY
 
-      - name: Compiler avec Roslyn + DLL Unity (sans licence, boucle de correctifs)
+      - name: Compiler avec Roslyn + DLL Unity 2018 (sans licence, boucle de correctifs)
         shell: bash
         run: |
           # Le shell GitHub est lancé avec -e : on le désactive pour lire les codes de sortie.
@@ -1282,18 +1399,20 @@ jobs:
           #    nécessaire pour LIRE les DLL, seul l'éditeur en exige une pour s'exécuter).
           IMAGE=""
           USED=""
-          for V in "$UNITY_VERSION" 6000.3.11f1 6000.0.58f1; do
+          for V in "$UNITY_VERSION" 2018.4.36f1 2018.4.30f1 2018.4.20f1 2019.4.40f1; do
             [ -n "$V" ] || continue
-            echo "Essai de l'image : unityci/editor:ubuntu-${V}-base-3"
-            if docker pull "unityci/editor:ubuntu-${V}-base-3"; then
-              IMAGE="unityci/editor:ubuntu-${V}-base-3"
-              USED="$V"
-              break
-            fi
+            for FLAVOR in base-3 base-1 base-0; do
+              echo "Essai de l'image : unityci/editor:ubuntu-${V}-${FLAVOR}"
+              if docker pull "unityci/editor:ubuntu-${V}-${FLAVOR}"; then
+                IMAGE="unityci/editor:ubuntu-${V}-${FLAVOR}"
+                USED="$V"
+                break 2
+              fi
+            done
           done
 
           if [ -z "$IMAGE" ]; then
-            echo "::error::Aucune image Docker Unity 6000.x trouvée pour les références"
+            echo "::error::Aucune image Docker Unity 2018.x trouvée pour les références"
             exit 1
           fi
 
@@ -1304,14 +1423,21 @@ jobs:
           fi
 
           mkdir -p refs/check
-          docker run --rm -v "$W/refs:/out" "$IMAGE" bash -c '
+          docker run --rm -e NET4X="$NET4X" -v "$W/refs:/out" "$IMAGE" bash -c '
             set -e
-            cp -r /opt/unity/Editor/Data/Managed/UnityEngine /out/UnityEngine
-            cp -r /opt/unity/Editor/Data/NetStandard /out/NetStandard
+            D=/opt/unity/Editor/Data
+            cp -r $D/Managed/UnityEngine /out/UnityEngine
+            mkdir -p /out/profile
+            if [ "$NET4X" = "1" ]; then
+              cp $D/MonoBleedingEdge/lib/mono/4.5-api/*.dll /out/profile/
+              cp $D/MonoBleedingEdge/lib/mono/4.5-api/Facades/*.dll /out/profile/
+            else
+              cp $D/Mono/lib/mono/unity/*.dll /out/profile/
+            fi
           '
           if [ $? -ne 0 ]; then
             echo "::error::Copie des DLL Unity impossible. Chemins disponibles dans l'image :"
-            docker run --rm "$IMAGE" bash -c 'find /opt/unity -name "UnityEngine.CoreModule.dll" -o -name netstandard.dll | head -n 10'
+            docker run --rm "$IMAGE" bash -c 'find /opt/unity -name "UnityEngine.dll" -o -name mscorlib.dll | head -n 20'
             exit 1
           fi
           sudo chown -R "$USER" refs
@@ -1319,8 +1445,9 @@ jobs:
           echo "=== Références copiées ==="
           ls refs/UnityEngine | head -n 5
           ls refs/UnityEngine | wc -l
-          ls refs/NetStandard/ref/2.1.0 2>/dev/null | head -n 3
-          ls refs/NetStandard/compat/2.1.0/shims/netstandard 2>/dev/null | wc -l
+          echo "Profil .NET (NET4X=$NET4X) :"
+          ls refs/profile | head -n 5
+          ls refs/profile | wc -l
 
           # 2) Compilateur Roslyn du SDK dotnet de la machine
           CSC=$(find /usr/share/dotnet/sdk /usr/lib/dotnet/sdk -path '*Roslyn/bincore/csc.dll' 2>/dev/null | sort | tail -n1)
@@ -1366,15 +1493,14 @@ jobs:
               echo "-nologo"
               echo "-target:library"
               echo "-out:$W/refs/check/Assembly-CSharp.dll"
-              echo "-langversion:9.0"
+              echo "-langversion:7.3"
               echo "-unsafe"
               echo "-nostdlib+"
               echo "-deterministic"
               echo "-warn:0"
               echo "-nowarn:0169,0649,0618,1701,1702"
-              echo "-define:UNITY_STANDALONE;UNITY_STANDALONE_WIN;UNITY_6000_0_OR_NEWER;UNITY_2022_3_OR_NEWER;UNITY_2021_3_OR_NEWER;UNITY_2021_2_OR_NEWER"
-              echo "-r:$W/refs/NetStandard/ref/2.1.0/netstandard.dll"
-              for f in "$W"/refs/NetStandard/compat/2.1.0/shims/netstandard/*.dll; do echo "-r:$f"; done
+              echo "-define:UNITY_STANDALONE;UNITY_STANDALONE_WIN;UNITY_2018_4_OR_NEWER;UNITY_2018_3_OR_NEWER;UNITY_2018_2_OR_NEWER;UNITY_2018_1_OR_NEWER;UNITY_2017_4_OR_NEWER;UNITY_2017_1_OR_NEWER;UNITY_5_6_OR_NEWER;UNITY_5_3_OR_NEWER"
+              for f in "$W"/refs/profile/*.dll; do echo "-r:$f"; done
               for f in "$W"/refs/UnityEngine/*.dll; do echo "-r:$f"; done
               while IFS= read -r f; do [ -n "$f" ] && echo "-r:$f"; done < "$W/refs/plugins.txt"
               (cd src/ExportedProject && find Assets -name '*.cs' -not -path '*/Editor/*' -not -path '*/editor/*' | sort | sed 's/.*/"&"/')
@@ -1397,7 +1523,7 @@ jobs:
 
           {
             echo "Compilation de contrôle : Roslyn + références Unity $USED (sans éditeur ni licence)"
-            echo "Scripts du dossier Editor exclus. Défines : UNITY_STANDALONE_WIN, UNITY_6000_0_OR_NEWER."
+            echo "Scripts du dossier Editor exclus. Défines : UNITY_STANDALONE_WIN, UNITY_2018_*. Langage C# 7.3."
             echo "Dernier code de sortie : $EXIT"
             echo
             echo "Erreurs restantes (distinctes) :"
@@ -1487,6 +1613,69 @@ jobs:
             echo ""
             echo "$LINK"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Résumé des erreurs de console (Summary du run)
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import collections, glob, os, re
+
+          summary = os.environ["GITHUB_STEP_SUMMARY"]
+          version = os.environ.get("UNITY_VERSION", "?")
+          used = "?"
+          if os.path.exists("logs/unity_refs_version.txt"):
+              used = open("logs/unity_refs_version.txt").read().strip()
+
+          pat = re.compile(
+              r"^(?P<file>[^\s()][^()\n]*\.cs)\((?P<l>\d+),(?P<c>\d+)\): error (?P<code>CS\d+): (?P<msg>.*)$",
+              re.M)
+
+          def errors_of(path):
+              txt = open(path, encoding="utf-8", errors="replace").read()
+              return sorted({(m["file"], int(m["l"]), int(m["c"]), m["code"], m["msg"].strip()) for m in pat.finditer(txt)})
+
+          def num(p):
+              return int(re.search(r"attempt_(\d+)\.log", p).group(1))
+
+          attempts = sorted(glob.glob("logs/attempt_*.log"), key=num)
+          out = ["## Erreurs de console (compilation de contrôle, éditeur visé : Unity %s)" % version, ""]
+
+          if not attempts:
+              out += ["Aucune compilation de contrôle n'a tourné : regarde l'étape « Compiler avec Roslyn » plus haut.", ""]
+          else:
+              last = errors_of(attempts[-1])
+              out += ["Références du moteur : Unity %s. Compilation Roslyn (sans éditeur, sans licence)." % used, ""]
+              out += ["| Tentative | Erreurs distinctes |", "|---|---|"]
+              for p in attempts:
+                  out.append("| %d | %d |" % (num(p), len(errors_of(p))))
+              out.append("")
+
+              if not last:
+                  out += ["**0 erreur de compilation** à la dernière tentative.", "",
+                          "Ça ne veut pas dire 0 dans ta console Unity : les erreurs d'import d'assets "
+                          "(ex. `m_AssetToPrefab`), de DLL (ex. `LitJson.dll`), d'Android SDK et d'exécution "
+                          "ne sont pas visibles ici.", ""]
+              else:
+                  by_code = collections.Counter(e[3] for e in last)
+                  out += ["**%d erreur(s) distincte(s) restante(s)** : le Play Mode restera bloqué tant qu'il en reste." % len(last), ""]
+                  out += ["| Code | Nombre |", "|---|---|"]
+                  for code, n in by_code.most_common():
+                      out.append("| %s | %d |" % (code, n))
+                  out += ["", "### Les 60 premières", "", "```text"]
+                  for f, l, c, code, msg in last[:60]:
+                      out.append("%s(%d,%d): %s: %s" % (f, l, c, code, msg[:300]))
+                  if len(last) > 60:
+                      out.append("... et %d autres (voir le fichier logs/unity_build.log de l'artifact unity6-logs)" % (len(last) - 60))
+                  out += ["```", ""]
+
+          if os.path.exists("logs/compile_report.txt"):
+              out += ["Rapport complet : `CI_COMPILE_REPORT.txt` à la racine du zip.", ""]
+
+          with open(summary, "a", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n")
+          print("\n".join(out[:25]))
+          PY
 
       - name: Upload logs compilation
         if: always()
