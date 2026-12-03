@@ -1,4 +1,4 @@
-name: Subway Surfers 1.105.0 - APK vers projet Unity (AssetRipper) + lien gofile
+name: Subway Surfers 1.105.0 - APK vers projet Unity 6000.6.11f1 (AssetRipper) + lien gofile
 
 on:
   workflow_dispatch:
@@ -7,6 +7,11 @@ on:
         description: "Lien archive.org (APK ou ZIP contenant l'APK), version Mono"
         required: true
         default: "https://archive.org/download/sybo-subway-surf-android/086%20Subway%20Surfers%202014%201.105.0%20%281200%29.zip"
+        type: string
+      unity_version:
+        description: "Version de l'éditeur Unity visée (image Docker essayée en premier)"
+        required: false
+        default: "6000.6.11f1"
         type: string
 
 permissions:
@@ -430,3 +435,1000 @@ jobs:
           name: logs-rip
           path: logs/
           if-no-files-found: warn
+
+
+  # ============================================================
+  # JOB 3 : PROJET COMPATIBLE UNITY 6 (correctifs + compilation de contrôle)
+  # ============================================================
+
+  unity6:
+    name: Projet compatible Unity (compilation de contrôle)
+    needs: rip
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    env:
+      UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+      UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+      UNITY_VERSION: ${{ inputs.unity_version }}
+
+    steps:
+      - name: Libérer de l'espace disque
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+
+          df -h /
+
+      - name: Télécharger export Unity
+        uses: actions/download-artifact@v4
+        with:
+          name: unity-export
+
+      - name: Décompresser projet
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p src logs
+          unzip -q export.zip -d src
+
+          [ -d src/ExportedProject/Assets ] || {
+            echo "::error::ExportedProject/Assets introuvable dans export.zip"
+            find src -maxdepth 2
+            exit 1
+          }
+
+          PV=src/ExportedProject/ProjectSettings/ProjectVersion.txt
+          mkdir -p src/ExportedProject/ProjectSettings
+          if [ -f "$PV" ]; then
+            echo "Version Unity d'origine du projet :"
+            cat "$PV"
+          else
+            echo "Pas de ProjectVersion.txt (jeu Unity 4 ?)"
+          fi
+
+      - name: Noms de fichiers compatibles Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import os, re
+
+          root = "src/ExportedProject"
+          bad = re.compile(r'[<>:"|?*\x00-\x1f]')
+          reserved = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
+
+          def safe(name):
+              n = bad.sub("_", name).rstrip(" .")
+              if n.split(".")[0].upper() in reserved:
+                  n = "_" + n
+              return n or "_"
+
+          renamed = 0
+          for d, dirs, files in os.walk(root, topdown=False):
+              for f in [x for x in files if not x.endswith(".meta")] + dirs:
+                  n = safe(f)
+                  if n == f:
+                      continue
+                  src = os.path.join(d, f)
+                  dst = os.path.join(d, n)
+                  k = 1
+                  while os.path.exists(dst):
+                      stem, ext = os.path.splitext(n)
+                      dst = os.path.join(d, "%s_dup%d%s" % (stem, k, ext))
+                      k += 1
+                  os.rename(src, dst)
+                  if os.path.exists(src + ".meta"):
+                      os.rename(src + ".meta", dst + ".meta")
+                  print("Renommé (nom invalide sous Windows) :", src, "->", os.path.basename(dst))
+                  renamed += 1
+          print("Noms invalides Windows corrigés :", renamed)
+
+          longest = []
+          for d, dirs, files in os.walk(root):
+              for f in files:
+                  p = os.path.relpath(os.path.join(d, f), root)
+                  longest.append((len(p), p))
+          longest.sort(reverse=True)
+          print("Chemins les plus longs (relatifs au projet) :")
+          for n, p in longest[:5]:
+              print("  ", n, p)
+          if longest and longest[0][0] > 200:
+              print("::warning::Chemins > 200 caractères : décompresse le zip dans un dossier court (ex. C:\\U)")
+          PY
+
+      - name: Retirer l'éventuel BOM des scripts C#
+        run: |
+          find src/ExportedProject/Assets -name '*.cs' -print0 |
+            xargs -0 -r sed -i '1s/^\xEF\xBB\xBF//'
+
+      - name: Correctif CompressionLevel (CS0104)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          F=$(find src/ExportedProject/Assets -name CloudServer2.cs | head -n1)
+
+          if [ -z "$F" ]; then
+            echo "::warning::CloudServer2.cs introuvable"
+            exit 0
+          fi
+
+          if ! grep -q 'using CompressionLevel =' "$F"; then
+            sed -i '1i using CompressionLevel = Ionic.Zlib.CompressionLevel;' "$F"
+          fi
+
+          head -n 3 "$F"
+
+      - name: Correctif unsafe (CS0227)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Méthode 1 : fichier de réponse du compilateur
+          printf -- '-unsafe\n' > src/ExportedProject/Assets/csc.rsp
+
+          # Méthode 2 : réglage Player Settings (si la clé existe déjà)
+          PS=src/ExportedProject/ProjectSettings/ProjectSettings.asset
+          if [ -f "$PS" ] && grep -q 'allowUnsafeCode:' "$PS"; then
+            sed -i 's/allowUnsafeCode: .*/allowUnsafeCode: 1/' "$PS"
+          fi
+
+          grep -n 'allowUnsafeCode' "$PS" || true
+
+      - name: Correctif EnvironmentUtility (CS0110)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/EnvironmentUtility.cs", recursive=True)
+
+          if not files:
+              print("EnvironmentUtility.cs introuvable, rien à faire")
+              sys.exit(0)
+
+          path = files[0]
+          with open(path, encoding="utf-8-sig") as f:
+              s = f.read()
+
+          print("=== EnvironmentUtility.cs AVANT (40 premières lignes) ===")
+          for i, l in enumerate(s.splitlines()[:40], 1):
+              print(f"{i:3}: {l}")
+
+          # Instruction complète, même sur plusieurs lignes, sans ancrage de ligne
+          pat = re.compile(
+              r'\bconst\s+([\w.<>\[\]?]+)\s+ActiveTargetPlatform\b[^;]*;', re.S)
+          m = pat.search(s)
+
+          if m:
+              typ = m.group(1)
+              simple = typ.split(".")[-1]
+              value = None
+
+              for cs in glob.glob(root + "/**/*.cs", recursive=True):
+                  try:
+                      t = open(cs, encoding="utf-8-sig", errors="ignore").read()
+                  except Exception:
+                      continue
+                  em = re.search(
+                      r'enum\s+' + re.escape(simple) + r'\b[^{]*\{([^}]*)\}', t)
+                  if not em:
+                      continue
+                  members, cur = [], -1
+                  for part in em.group(1).split(","):
+                      part = part.strip()
+                      nm = re.match(
+                          r'^(\w+)\s*(?:=\s*(-?(?:0x[0-9A-Fa-f]+|\d+)))?', part)
+                      if not nm:
+                          continue
+                      cur = int(nm.group(2), 0) if nm.group(2) else cur + 1
+                      members.append((nm.group(1), cur))
+                  ios = [x for x in members
+                         if re.search(r'ios|iphone|apple', x[0], re.I)]
+                  pick = (ios or members or [None])[0]
+                  print("Enum", simple, "->", members, "choix :", pick)
+                  if pick:
+                      value = pick[1]
+                  break
+
+              if value is not None:
+                  new = f"const {typ} ActiveTargetPlatform = ({typ}){value};"
+              elif simple in ("string", "String"):
+                  new = 'const string ActiveTargetPlatform = "iOS";'
+              elif simple in ("int", "Int32"):
+                  new = "const int ActiveTargetPlatform = 0;"
+              else:
+                  new = f"static readonly {typ} ActiveTargetPlatform = default({typ});"
+
+              s = s[:m.start()] + new + s[m.end():]
+              print("Remplacé par :", new)
+          else:
+              # Dernier recours : toutes les const du fichier -> static readonly
+              print("Motif non trouvé : toutes les const -> static readonly")
+              s = re.sub(r'\bconst\b', 'static readonly', s)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+
+          print("=== EnvironmentUtility.cs APRES (40 premières lignes) ===")
+          for i, l in enumerate(s.splitlines()[:40], 1):
+              print(f"{i:3}: {l}")
+          PY
+
+      - name: Correctif Debug ambigu (CS0104)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if (re.search(r'^\s*using\s+System\.Diagnostics\s*;', s, re.M)
+                      and re.search(r'^\s*using\s+UnityEngine\s*;', s, re.M)
+                      and not re.search(r'using\s+Debug\s*=', s)):
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(re.sub(r"^([ \t]*)using\s+System\.Diagnostics\s*;", r"\1using Debug = UnityEngine.Debug;\n\g<0>", s, count=1, flags=re.M))
+                  n += 1
+          print("Fichiers corrigés (Debug) :", n)
+          PY
+
+      - name: Correctif OnlineSettings.downloaded (CS0079)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/OnlineSettings.cs", recursive=True)
+          if not files:
+              print("OnlineSettings.cs introuvable, rien à faire")
+              sys.exit(0)
+
+          path = files[0]
+          s = open(path, encoding="utf-8-sig").read()
+
+          print("=== AVANT (lignes contenant 'downloaded') ===")
+          for i, l in enumerate(s.splitlines(), 1):
+              if "downloaded" in l:
+                  print(f"{i:4}: {l}")
+
+          m = re.search(
+              r'((?:public|internal|private|protected)\s+)?((?:static\s+)?)event\s+([^;{=]+?)\s+downloaded\b\s*(;|\{)',
+              s)
+
+          if m:
+              acc = m.group(1) or ""
+              st = m.group(2) or ""
+              typ = m.group(3)
+              end = m.end()
+              if m.group(4) == "{":
+                  depth = 0
+                  j = m.end() - 1
+                  while j < len(s):
+                      if s[j] == "{":
+                          depth += 1
+                      elif s[j] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      j += 1
+                  end = j + 1
+              new = f"{acc}{st}{typ} downloaded;"
+              s = s[:m.start()] + new + s[end:]
+              print("Remplacé par :", new)
+          else:
+              print("Déclaration 'event ... downloaded' non trouvée")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(s)
+
+          print("=== APRES (lignes contenant 'downloaded') ===")
+          for i, l in enumerate(s.splitlines(), 1):
+              if "downloaded" in l:
+                  print(f"{i:4}: {l}")
+          PY
+
+      - name: Correctif accesseurs et delegates (CS0571)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          # new Func<string>(null, (IntPtr)(void*)(ulong)(UIntPtr/*delegate*<string>*/)(&Type.get_Prop))
+          pat = re.compile(
+              r'new\s+([\w.]+(?:<[^>()]*>)?)\(\s*null\s*,\s*\(IntPtr\)\s*\(void\s*\*\)\s*\(ulong\)\s*'
+              r'\(UIntPtr\s*/\*delegate\*<[^*]*>\*/\)\s*\(&\s*([\w.]+)\)\s*\)')
+
+          def rep(m):
+              typ, target = m.group(1), m.group(2)
+              name = target.split(".")[-1]
+              if name.startswith("get_"):
+                  owner = target.rsplit(".", 1)[0] if "." in target else "this"
+                  return f"new {typ}(() => {owner}.{name[4:]})"
+              return f"new {typ}({target})"
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub(rep, s)
+              s2 = re.sub(
+                  r'\.get_(syboAnalyticsUserId|deviceModel|deviceName|operatingSystem|processorType|graphicsDeviceName)\(\)',
+                  r'.\1', s2)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés :", n)
+          PY
+
+          F=$(find src/ExportedProject/Assets -name SecretPopup.cs | head -n1)
+          if [ -n "$F" ]; then
+            grep -n 'get_\|IntPtr' "$F" || echo "SecretPopup.cs : plus de get_ ni IntPtr"
+          fi
+
+      - name: Correctif Stream.CopyTo retournant un int (CS0029)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+
+          helper = """using System.IO;
+
+          public static class CIStreamHelper
+          {
+              public static int CopyToCount(Stream source, Stream destination)
+              {
+                  byte[] buffer = new byte[81920];
+                  int total = 0;
+                  int read;
+                  while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+                  {
+                      destination.Write(buffer, 0, read);
+                      total += read;
+                  }
+                  return total;
+              }
+          }
+          """
+          # Les espaces de tête dus à l'indentation YAML sont sans importance en C#
+          with open(root + "/CIStreamHelper.cs", "w", encoding="utf-8") as f:
+              f.write(helper)
+
+          pat = re.compile(r'(\breturn\s+|=\s*)([\w.]+)\.CopyTo\(([\w.]+)\)\s*;')
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              if p.endswith("CIStreamHelper.cs"):
+                  continue
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub(r'\1CIStreamHelper.CopyToCount(\2, \3);', s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (CopyTo) :", n)
+          PY
+
+      - name: Correctif Application.CaptureScreenshot (CS0619)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find src/ExportedProject/Assets -name '*.cs' -print0 |
+            xargs -0 -r sed -i -E \
+              's/\bApplication\.CaptureScreenshot\(/ScreenCapture.CaptureScreenshot(/g'
+
+          grep -rn 'CaptureScreenshot' src/ExportedProject/Assets --include=*.cs || true
+
+      - name: Correctif UnityWebRequest.isError (CS1061)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          pat = re.compile(r'\b([A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*)\.isError\b')
+
+          def rep(m):
+              v = m.group(1)
+              return ("(" + v + ".result == UnityWebRequest.Result.ConnectionError || "
+                      + v + ".result == UnityWebRequest.Result.ProtocolError)")
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if "UnityWebRequest" not in s or ".isError" not in s:
+                  continue
+              s2 = pat.sub(rep, s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (isError) :", n)
+          PY
+
+      - name: Correctif FacebookSession.GetState (Enum.Parse sur chaîne vide)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p src/ExportedProject/Assets/Plugins/Assembly-CSharp-firstpass
+          cat > src/ExportedProject/Assets/Plugins/Assembly-CSharp-firstpass/CIEnumHelper.cs <<'CSEOF'
+          public static class CIEnumHelper
+          {
+              public static object Parse(System.Type enumType, string value)
+              {
+                  return Parse(enumType, value, false);
+              }
+
+              public static object Parse(System.Type enumType, string value, bool ignoreCase)
+              {
+                  try
+                  {
+                      if (!string.IsNullOrEmpty(value))
+                          return System.Enum.Parse(enumType, value, ignoreCase);
+                  }
+                  catch (System.Exception)
+                  {
+                  }
+
+                  System.Array values = System.Enum.GetValues(enumType);
+                  return values.Length > 0 ? values.GetValue(0) : System.Enum.ToObject(enumType, 0);
+              }
+          }
+          CSEOF
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/FacebookSession.cs", recursive=True)
+          if not files:
+              print("FacebookSession.cs introuvable, rien à faire")
+          for p in files:
+              s = open(p, encoding="utf-8-sig").read()
+              s2, n = re.subn(r'\b(?:System\.)?Enum\.Parse\(', 'CIEnumHelper.Parse(', s)
+              with open(p, "w", encoding="utf-8") as f:
+                  f.write(s2)
+              print(p, ":", n, "Enum.Parse remplacés")
+          PY
+
+      - name: Correctif XRDevice.model (CS0117)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          pat = re.compile(r'(?:UnityEngine\.XR\.)?\bXRDevice\.model\b')
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = pat.sub('""', s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (XRDevice.model) :", n)
+          PY
+
+      - name: Correctif NaughtyAttributes.Editor / EnumButtonSelect (CS0234 / CS0246)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          p_using = re.compile(r'^[ \t]*using\s+NaughtyAttributes\.Editor\s*;[ \t]*\r?\n', re.M)
+          p_attr = re.compile(r'^[ \t]*\[\s*EnumButtonSelect(?:Attribute)?\s*(?:\([^)]*\))?\s*\][ \t]*\r?\n', re.M)
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              if "/Editor/" in p.replace("\\", "/"):
+                  continue
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              s2 = p_using.sub("", s)
+              s2 = p_attr.sub("", s2)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+          print("Fichiers corrigés (NaughtyAttributes.Editor / EnumButtonSelect) :", n)
+          PY
+
+      - name: Correctif GUILayer supprimé (CS0619 / CS1503)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re
+
+          root = "src/ExportedProject/Assets"
+          # Lignes du type : Object.Destroy(component.GetComponent<GUILayer>());
+          pat = re.compile(
+              r'^[ \t]*(?:UnityEngine\.)?(?:Object\.)?Destroy\([^;\n]*\bGUILayer\b[^;\n]*\)\s*;[ \t]*\r?\n',
+              re.M)
+
+          n = 0
+          for p in glob.glob(root + "/**/*.cs", recursive=True):
+              try:
+                  s = open(p, encoding="utf-8-sig", errors="ignore").read()
+              except Exception:
+                  continue
+              if "GUILayer" not in s:
+                  continue
+              s2 = pat.sub("", s)
+              if s2 != s:
+                  with open(p, "w", encoding="utf-8") as f:
+                      f.write(s2)
+                  n += 1
+                  print("Corrigé :", p)
+              if "GUILayer" in s2:
+                  print("::warning::GUILayer encore présent dans", p)
+          print("Fichiers corrigés (GUILayer) :", n)
+          PY
+
+      - name: Correctif ParticleAnimator / ParticleRenderer supprimés (CS0246)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          D=src/ExportedProject/Assets/Plugins/Assembly-CSharp-firstpass
+          mkdir -p "$D"
+
+          # Anciennes classes de particules (Unity 4), retirées depuis Unity 5.3.
+          # Stubs MonoBehaviour : le code compile, l'effet de neige est ignoré.
+          cat > "$D/ParticleAnimator.cs" <<'CSEOF'
+          using UnityEngine;
+
+          public class ParticleAnimator : MonoBehaviour
+          {
+              public Vector3 force;
+              public Vector3 rndForce;
+              public Vector3 localRotationAxis;
+              public Vector3 worldRotationAxis;
+              public float damping = 1f;
+              public float sizeGrow;
+              public bool doesAnimateColor;
+              public bool autodestruct;
+              public Color[] colorAnimation;
+          }
+          CSEOF
+
+          cat > "$D/ParticleRenderer.cs" <<'CSEOF'
+          using UnityEngine;
+
+          public class ParticleRenderer : MonoBehaviour
+          {
+              public Material material;
+              public Material sharedMaterial;
+              public Material[] materials;
+              public Material[] sharedMaterials;
+              public float velocityScale;
+              public float lengthScale;
+              public float maxParticleSize;
+              public int uvAnimationXTile = 1;
+              public int uvAnimationYTile = 1;
+              public float uvAnimationCycles = 1f;
+          }
+          CSEOF
+
+          grep -rn --include='*.cs' -E 'ParticleAnimator|ParticleRenderer' src/ExportedProject/Assets \
+            | grep -v 'Plugins/Assembly-CSharp-firstpass/Particle' | head -n 20 || true
+
+      - name: Correctif UISpinner (Time.* dans un initialiseur de champ)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import glob, re, sys
+
+          root = "src/ExportedProject/Assets"
+          files = glob.glob(root + "/**/UISpinner.cs", recursive=True)
+          if not files:
+              print("UISpinner.cs introuvable, rien à faire")
+              sys.exit(0)
+
+          p = files[0]
+          s = open(p, encoding="utf-8-sig").read()
+
+          print("=== UISpinner.cs AVANT (lignes avec Time.) ===")
+          for i, l in enumerate(s.splitlines(), 1):
+              if "Time." in l:
+                  print(f"{i:4}: {l}")
+
+          m = re.search(r"\bclass\s+UISpinner\b[^{]*\{", s)
+          if not m:
+              print("Classe UISpinner introuvable")
+              sys.exit(0)
+
+          start = m.end()
+          pat = re.compile(
+              r"(^[ \t]*(?:(?:public|private|protected|internal|static|readonly)[ \t]+)*"
+              r"[\w.<>\[\]]+[ \t]+\w+[ \t]*=)"
+              r"[^;{}]*\bTime\.(?:realtimeSinceStartup|time|unscaledTime|deltaTime|fixedTime)\b[^;{}]*;",
+              re.M)
+
+          out, last, n = [], 0, 0
+          for mm in pat.finditer(s, start):
+              seg = s[start:mm.start()]
+              if seg.count("{") - seg.count("}") != 0:
+                  continue  # variable locale dans une méthode : on ne touche pas
+              out.append(s[last:mm.start()])
+              out.append(mm.group(1) + " default;")
+              last = mm.end()
+              n += 1
+              print("Initialiseur de champ neutralisé :", mm.group(0).strip())
+          out.append(s[last:])
+          s2 = "".join(out)
+
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s2)
+
+          print("Initialiseurs corrigés :", n)
+          print("=== APRES (lignes avec Time.) ===")
+          for i, l in enumerate(s2.splitlines(), 1):
+              if "Time." in l:
+                  print(f"{i:4}: {l}")
+          PY
+
+      - name: Correctif fichiers en collision de casse (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import collections, os
+
+          root = "src/ExportedProject/Assets"
+
+          groups = collections.defaultdict(list)
+          for d, dirs, files in os.walk(root):
+              for f in files:
+                  if f.endswith(".meta"):
+                      continue
+                  groups[(d, f.lower())].append(f)
+
+          n = 0
+          for (d, low), names in sorted(groups.items()):
+              if len(names) < 2:
+                  continue
+              names.sort()
+              for k, f in enumerate(names[1:], 1):
+                  stem, ext = os.path.splitext(f)
+                  new = f"{stem}__case{k}{ext}"
+                  os.rename(os.path.join(d, f), os.path.join(d, new))
+                  meta = os.path.join(d, f + ".meta")
+                  if os.path.exists(meta):
+                      os.rename(meta, os.path.join(d, new + ".meta"))
+                  print("Renommé :", os.path.join(d, f), "->", new)
+                  n += 1
+          print("Fichiers en collision de casse renommés :", n)
+
+          dg = collections.defaultdict(list)
+          for d, dirs, files in os.walk(root):
+              for x in dirs:
+                  dg[(d, x.lower())].append(x)
+          for (d, low), names in dg.items():
+              if len(names) > 1:
+                  print("::warning::Dossiers en collision de casse :", d, names)
+          PY
+
+      - name: Outil de correction des API Unity 4 supprimées (propriétés, WebPlayer)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1) Plateformes supprimées : remplacement direct
+          find src/ExportedProject/Assets -name '*.cs' -print0 |
+            xargs -0 -r sed -i \
+              -e 's/RuntimePlatform\.WindowsWebPlayer/RuntimePlatform.WindowsPlayer/g' \
+              -e 's/RuntimePlatform\.OSXWebPlayer/RuntimePlatform.OSXPlayer/g' \
+              -e 's/RuntimePlatform\.OSXDashboardPlayer/RuntimePlatform.OSXPlayer/g'
+
+          # 2) Outil appelé après chaque compilation ratée : lit le log Unity et
+          #    remplace, ligne par ligne, .collider/.renderer/.animation/... par
+          #    GetComponent<...>() uniquement là où Unity signale l'erreur CS0619.
+          cat > fix_cs0619.py <<'PY'
+          import os, re, sys
+
+          MAP = {
+              "animation": "Animation", "renderer": "Renderer", "collider": "Collider",
+              "camera": "Camera", "light": "Light", "rigidbody": "Rigidbody",
+              "audio": "AudioSource", "particleSystem": "ParticleSystem",
+              "guiText": "GUIText", "guiTexture": "GUITexture",
+              "hingeJoint": "HingeJoint", "constantForce": "ConstantForce",
+              "collider2D": "Collider2D", "rigidbody2D": "Rigidbody2D",
+          }
+          # Membres de l'ancien système de particules : l'instruction est mise en commentaire
+          COMMENT_OUT = {"particleEmitter"}
+
+          log = open("logs/unity_build.log", encoding="utf-8", errors="replace").read()
+
+          p_component = re.compile(
+              r"(Assets/[^()\n]+\.cs)\((\d+),\d+\): error CS0619: '[\w.]+\.(\w+)' is obsolete")
+          p_rename = re.compile(
+              r"(Assets/[^()\n]+\.cs)\((\d+),\d+\): error CS0619: '[\w.]+\.(\w+)' is obsolete: "
+              r"'.*?\(UnityUpgradable\) -> ([A-Za-z_]\w*)'")
+          p_missing = re.compile(
+              r"(Assets/[^()\n]+\.cs)\((\d+),\d+\): error CS0117: '[\w.]+' does not contain a definition for '(\w+)'")
+
+          edits = {}   # fichier -> {ligne: [(type, données)]}
+          def add(f, l, kind, data):
+              edits.setdefault(f, {}).setdefault(int(l), []).append((kind, data))
+
+          renamed = set()
+          for f, l, old, new in p_rename.findall(log):
+              add(f, l, "rename", (old, new))
+              renamed.add((f, l, old))
+          for f, l, prop in p_component.findall(log):
+              if prop in MAP and (f, l, prop) not in renamed:
+                  add(f, l, "component", prop)
+          for f, l, name in p_missing.findall(log):
+              if name in COMMENT_OUT:
+                  add(f, l, "comment", name)
+
+          changed = 0
+          for f, lines in edits.items():
+              path = "src/ExportedProject/" + f
+              if not os.path.exists(path):
+                  continue
+              src = open(path, encoding="utf-8", errors="replace").read().split("\n")
+              for ln, ops in lines.items():
+                  if ln - 1 >= len(src):
+                      continue
+                  s = src[ln - 1]
+                  for kind, data in ops:
+                      if kind == "rename":
+                          old, new = data
+                          n = re.sub(r"\." + old + r"\b", "." + new, s)
+                      elif kind == "comment":
+                          n = s if s.lstrip().startswith("//") else re.sub(r"^(\s*)", r"\1// ", s, count=1)
+                      else:
+                          prop = data
+                          def repl(m, prop=prop, s=s):
+                              before = s[:m.start()]
+                              after = s[m.end():].lstrip()
+                              # Déclaration d'une variable/paramètre portant ce nom : on ne touche pas
+                              if re.search(r"\b[A-Z]\w*(?:<[^>]*>)?(?:\[\])?\s+$", before) \
+                                      and re.match(r"(=(?!=)|;|,|\)|in\b)", after):
+                                  return m.group(0)
+                              return "GetComponent<%s>()" % MAP[prop]
+                          n = re.sub(r"(?<!\w)" + prop + r"(?![\w(<])", repl, s)
+                      if n != s:
+                          s = n
+                          changed += 1
+                  src[ln - 1] = s
+              open(path, "w", encoding="utf-8").write("\n".join(src))
+
+          print("Corrections appliquées :", changed)
+          sys.exit(0 if changed else 1)
+          PY
+
+      - name: Compiler le projet avec l'éditeur Unity (boucle de correctifs)
+        shell: bash
+        run: |
+          # Le shell GitHub est lancé avec -e : on le désactive pour lire les codes de sortie.
+          set +e
+          set -u
+
+          IMAGE=""
+          USED=""
+          for V in "$UNITY_VERSION" 6000.3.11f1 6000.0.58f1 2022.3.62f1; do
+            [ -n "$V" ] || continue
+            for FLAVOR in base-3 windows-mono-3; do
+              echo "Essai de l'image : unityci/editor:ubuntu-${V}-${FLAVOR}"
+              if docker pull "unityci/editor:ubuntu-${V}-${FLAVOR}"; then
+                IMAGE="unityci/editor:ubuntu-${V}-${FLAVOR}"
+                USED="$V"
+                break 2
+              fi
+            done
+          done
+
+          if [ -z "$IMAGE" ]; then
+            echo "::error::Aucune image Docker Unity trouvée (essayées : $UNITY_VERSION, 6000.3.11f1, 6000.0.58f1, 2022.3.62f1)"
+            exit 1
+          fi
+
+          echo "Docker image utilisée : $IMAGE"
+          echo "$USED" > logs/unity_used_version.txt
+          if [ "$USED" != "$UNITY_VERSION" ]; then
+            echo "::warning::Pas d'image pour $UNITY_VERSION : compilation vérifiée avec $USED seulement. Le projet N'EST PAS validé sur $UNITY_VERSION."
+          fi
+
+          UNITY_EXIT=1
+          for ATTEMPT in 1 2 3 4 5; do
+            echo "=== Tentative $ATTEMPT ==="
+            rm -f logs/unity_exit.txt
+            docker run --rm \
+              -e UNITY_EMAIL \
+              -e UNITY_PASSWORD \
+              -v "$PWD/src/ExportedProject:/project" \
+              -v "$PWD/logs:/logs" \
+              "$IMAGE" bash -c '
+                set -o pipefail
+
+                LC=$(find /opt/unity \
+                  -name Unity.Licensing.Client \
+                  -type f | head -n1)
+
+                if [ -n "$LC" ]; then
+                  chmod +x "$LC"
+
+                  "$LC" --activate-all \
+                    --username "$UNITY_EMAIL" \
+                    --password "$UNITY_PASSWORD" \
+                    --include-personal \
+                    2>&1 | tee /logs/license.log
+                fi
+
+                unity-editor \
+                  -batchmode \
+                  -nographics \
+                  -quit \
+                  -accept-apiupdate \
+                  -username "$UNITY_EMAIL" \
+                  -password "$UNITY_PASSWORD" \
+                  -projectPath /project \
+                  -logFile /logs/unity_build.log
+
+                echo $? > /logs/unity_exit.txt
+              '
+
+            sudo chown -R "$USER" src logs
+            UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo 1)
+            [ "$UNITY_EXIT" = "0" ] && break
+            python3 fix_cs0619.py || break
+          done
+
+          echo "Unity exit : $UNITY_EXIT"
+
+          if [ "$UNITY_EXIT" != "0" ]; then
+            echo "=== Erreurs de compilation C# ==="
+            grep -E 'error CS[0-9]+' logs/unity_build.log | sort -u | head -n 80 || true
+            echo "=== Autres erreurs ==="
+            grep -inE 'error|exception' logs/unity_build.log |
+              grep -vE 'error CS|Peak|ALLOC|HubClient|REST server port|LogAssemblyErrors' | head -n 60 || true
+            echo "=== Fin du log ==="
+            tail -n 60 logs/unity_build.log || true
+            echo "::error::Compilation Unity échouée"
+            exit 1
+          fi
+
+          echo "Compilation Unity OK avec $USED"
+
+      - name: Préparer le projet final (version éditeur, nettoyage, zip)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd src/ExportedProject
+
+          # Nettoyage : on ne livre que le projet, pas les caches de l'éditeur Linux
+          rm -rf Library Temp Logs obj Build build UserSettings .vs .idea
+          rm -f ./*.csproj ./*.sln Packages/packages-lock.json
+
+          # Version de l'éditeur visée (Unity relit ce fichier à l'ouverture)
+          mkdir -p ProjectSettings
+          printf 'm_EditorVersion: %s\n' "$UNITY_VERSION" > ProjectSettings/ProjectVersion.txt
+          cat ProjectSettings/ProjectVersion.txt
+
+          zip -qr "$GITHUB_WORKSPACE/unity-project.zip" .
+          ls -lh "$GITHUB_WORKSPACE/unity-project.zip"
+
+      - name: Upload projet compatible
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity-project
+          path: unity-project.zip
+          retention-days: 7
+
+      - name: Envoyer le projet compatible sur gofile
+        shell: bash
+        run: |
+          # Le shell GitHub est lancé avec -e : on le désactive, un échec gofile
+          # ne doit pas faire échouer le run (l'artifact unity-export existe déjà).
+          set +e
+
+          ls -lh unity-project.zip
+
+          upload() {
+            curl -sS --fail-with-body --retry 3 --retry-delay 5 -m 7200 \
+              -F "file=@unity-project.zip" "$1"
+          }
+
+          RESP=$(upload "https://upload.gofile.io/uploadfile")
+          echo "Réponse gofile : $(echo "$RESP" | head -c 600)"
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null)
+
+          if [ -z "$LINK" ]; then
+            echo "Premier essai sans lien, recherche d'un serveur gofile..."
+            SRV=$(curl -sS https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty' 2>/dev/null)
+            echo "Serveur : $SRV"
+            if [ -n "$SRV" ]; then
+              RESP=$(upload "https://${SRV}.gofile.io/uploadfile")
+              echo "Réponse gofile : $(echo "$RESP" | head -c 600)"
+              LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null)
+            fi
+          fi
+
+          if [ -z "$LINK" ]; then
+            echo "::warning::Upload gofile échoué : utilise l'artifact unity-project du run"
+            exit 0
+          fi
+
+          echo "=============================="
+          echo "LIEN GOFILE : $LINK"
+          echo "=============================="
+          echo "::notice title=Lien gofile::$LINK"
+          {
+            echo "## Lien gofile (projet compatible Unity $UNITY_VERSION)"
+            echo ""
+            echo "$LINK"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs compilation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity6-logs
+          path: logs/
+          if-no-files-found: warn
+          retention-days: 5
