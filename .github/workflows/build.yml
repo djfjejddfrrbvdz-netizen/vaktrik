@@ -1,0 +1,432 @@
+name: Subway Surfers 1.105.0 - APK vers projet Unity (AssetRipper) + lien gofile
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Lien archive.org (APK ou ZIP contenant l'APK), version Mono"
+        required: true
+        default: "https://archive.org/download/sybo-subway-surf-android/086%20Subway%20Surfers%202014%201.105.0%20%281200%29.zip"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+
+  # ============================================================
+  # JOB 1 : TELECHARGER L'APK UNE SEULE FOIS + DETECTER LE BACKEND
+  # ============================================================
+
+  detect:
+    name: Télécharger APK + détecter backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    outputs:
+      backend: ${{ steps.detect.outputs.backend }}
+
+    env:
+      APK_URL: ${{ inputs.apk_url }}
+
+    steps:
+      - name: Télécharger et vérifier l'APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DIRECT="$APK_URL"
+
+          [ -n "$DIRECT" ] || {
+            echo "::error::Lien direct introuvable"
+            exit 1
+          }
+
+          echo "Téléchargement : $DIRECT"
+
+          # aria2 = plusieurs connexions en parallèle (bien plus rapide sur archive.org)
+          sudo apt-get install -y -qq aria2 >/dev/null 2>&1 || true
+
+          if command -v aria2c >/dev/null 2>&1; then
+            aria2c -x 8 -s 8 -k 4M \
+              --max-tries=5 --retry-wait=3 \
+              --connect-timeout=30 --timeout=60 \
+              --summary-interval=15 --console-log-level=warn \
+              --user-agent="Mozilla/5.0" \
+              -o download.bin "$DIRECT" ||
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o download.bin "$DIRECT"
+          else
+            curl -fL --retry 5 --retry-all-errors \
+              --connect-timeout 30 --speed-limit 20000 --speed-time 60 \
+              -A "Mozilla/5.0" -o download.bin "$DIRECT"
+          fi
+
+          ls -lh download.bin
+
+          unzip -tq download.bin >/dev/null || {
+            echo "::error::Le fichier téléchargé n'est pas un APK/ZIP valide (page HTML ?)"
+            head -c 300 download.bin
+            exit 1
+          }
+
+          # APK direct : il contient AndroidManifest.xml
+          if unzip -l download.bin | grep -q 'AndroidManifest\.xml'; then
+            mv download.bin game.apk
+          else
+            echo "=== Contenu de l'archive ==="
+            unzip -l download.bin | head -n 40
+
+            mkdir -p unpacked
+            unzip -o -q download.bin -d unpacked
+
+            echo "=== APK trouvés ==="
+            find unpacked -type f -iname '*.apk' -printf '%s %p\n'
+
+            APK=$(find unpacked -type f -iname '*.apk' -printf '%s %p\n' |
+              sort -rn | head -n1 | cut -d' ' -f2-)
+
+            [ -n "$APK" ] || {
+              echo "::error::Aucun APK dans l'archive"
+              exit 1
+            }
+
+            cp "$APK" game.apk
+          fi
+
+          unzip -tq game.apk >/dev/null
+          ls -lh game.apk
+          {
+            echo "### APK utilisé"
+            echo "- Taille : $(du -h game.apk | cut -f1)"
+            echo "- Contient Assembly-CSharp.dll : $(unzip -l game.apk | grep -qi 'Assembly-CSharp\.dll' && echo oui || echo non)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "=== Architectures natives ==="
+          unzip -l game.apk | grep -E 'lib/[^/]+/' | awk '{print $4}' |
+            cut -d/ -f2 | sort -u || true
+
+      - name: Détecter le backend (Mono / IL2CPP)
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -l game.apk > apk_list.txt
+
+          HAS_IL2CPP=0
+          HAS_MONO=0
+          grep -qi 'libil2cpp\.so' apk_list.txt && HAS_IL2CPP=1 || true
+          grep -qi 'Assembly-CSharp\.dll' apk_list.txt && HAS_MONO=1 || true
+
+          if [ "$HAS_IL2CPP" = "1" ]; then
+            BACKEND="il2cpp"
+          elif [ "$HAS_MONO" = "1" ]; then
+            BACKEND="mono"
+          else
+            BACKEND="unknown"
+          fi
+
+          echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
+
+          echo "=============================="
+          echo "  BACKEND DETECTE : $BACKEND"
+          echo "=============================="
+
+          {
+            echo "## Backend détecté : **$BACKEND**"
+            echo ""
+            case "$BACKEND" in
+              mono)    echo "Le vrai code C# est présent (Assembly-CSharp.dll). Le build iOS est lancé." ;;
+              il2cpp)  echo "Code compilé en natif : seuls les noms de classes sont récupérables. Build iOS ignoré, seul le dump IL2CPP est lancé." ;;
+              *)       echo "Backend inconnu : l'APK ne contient ni Assembly-CSharp.dll ni libil2cpp.so." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$BACKEND" != "mono" ]; then
+            echo "::error::Ce workflow ne gère que le Mono (Assembly-CSharp.dll). Backend détecté : $BACKEND"
+            grep -iE 'Managed|\.dll|\.so' apk_list.txt | head -n 40 || true
+            exit 1
+          fi
+
+      - name: Extraire les DLL du jeu (lisibles avec ILSpy)
+        if: ${{ steps.detect.outputs.backend == 'mono' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p managed
+          unzip -o -q game.apk 'assets/bin/Data/Managed/*' -d managed || true
+
+          echo "=== DLL extraites ==="
+          find managed -name '*.dll' -printf '%f (%s bytes)\n' | sort
+
+          cd managed
+          zip -qr ../managed-dlls.zip .
+
+      - name: Upload APK (partagé avec les autres jobs)
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: game.apk
+          retention-days: 1
+
+      - name: Upload DLL du jeu (ouvrir avec ILSpy)
+        if: ${{ steps.detect.outputs.backend == 'mono' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: managed-dlls
+          path: managed-dlls.zip
+          retention-days: 5
+
+
+  # ============================================================
+  # JOB 2 : ASSETRIPPER (Mono uniquement)
+  # ============================================================
+
+  rip:
+    name: AssetRipper
+    needs: detect
+    if: ${{ needs.detect.outputs.backend == 'mono' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Préparer les dossiers
+        run: mkdir -p logs export
+
+      - name: Télécharger l'APK
+        uses: actions/download-artifact@v4
+        with:
+          name: apk
+
+      - name: Télécharger AssetRipper
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          API=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/AssetRipper/AssetRipper/releases/latest)
+
+          URL=$(echo "$API" | jq -r \
+            '[.assets[] | select(.name | test("linux.*x64";"i"))][0].browser_download_url // empty')
+
+          [ -n "$URL" ] || {
+            echo "::error::AssetRipper Linux x64 introuvable"
+            exit 1
+          }
+
+          curl -fL -o ar_archive "$URL"
+          mkdir -p ar
+
+          case "$URL" in
+            *.tar.xz) tar -xJf ar_archive -C ar ;;
+            *.tar.gz) tar -xzf ar_archive -C ar ;;
+            *.zip) unzip -q ar_archive -d ar ;;
+            *) echo "::error::Archive AssetRipper inconnue"; exit 1 ;;
+          esac
+
+          BIN=$(find ar -type f \
+            -name 'AssetRipper.GUI*' \
+            ! -name '*.dll' ! -name '*.pdb' ! -name '*.json' |
+            head -n1)
+
+          [ -n "$BIN" ] || {
+            echo "::error::Exécutable AssetRipper introuvable"
+            exit 1
+          }
+
+          chmod +x "$BIN"
+          echo "$PWD/$BIN" > ar_binary.txt
+
+      - name: Exporter le projet Unity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN=$(cat ar_binary.txt)
+
+          "$BIN" --headless --port 8888 --log \
+            --log-path "$PWD/logs/assetripper_internal.log" \
+            > logs/assetripper_stdout.log 2>&1 &
+
+          for i in $(seq 1 90); do
+            if curl -fsS localhost:8888 >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS localhost:8888/LoadFile \
+            -X POST \
+            --data-urlencode "path=$PWD/game.apk"
+
+          curl -fsS localhost:8888/Export/UnityProject \
+            -X POST \
+            --data-urlencode "path=$PWD/export" \
+            --data-urlencode "createSubfolder=false"
+
+          for i in $(seq 1 120); do
+            if grep -q 'Finished post-export' \
+              logs/assetripper_internal.log; then
+              break
+            fi
+            sleep 2
+          done
+
+          [ -d export/ExportedProject/Assets ] || {
+            echo "::error::Export Unity introuvable ou incomplet"
+            find export -maxdepth 3
+            exit 1
+          }
+
+          echo "Export AssetRipper terminé"
+
+          echo "=== Scripts exportés ==="
+          find export/ExportedProject/Assets/Scripts -name '*.cs' 2>/dev/null | wc -l
+
+      - name: Réexporter avec le contenu des AssetBundles
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BIN=$(cat ar_binary.txt)
+          B=export/ExportedProject/Assets/Resources/assetbundles
+
+          echo "Bundles .bytes trouvés : $(ls "$B"/*.bytes 2>/dev/null | wc -l)"
+
+          rm -rf game
+          mkdir -p game/bundles
+          unzip -q game.apk -d game/apk
+          cp "$B"/*.bytes game/bundles/ 2>/dev/null || true
+
+          # Arrêter la 1re instance d'AssetRipper
+          pkill -f "$BIN" || true
+          sleep 3
+
+          mv export export_apk_only
+          mkdir export
+
+          "$BIN" --headless --port 8889 --log \
+            --log-path "$PWD/logs/assetripper2_internal.log" \
+            > logs/assetripper2_stdout.log 2>&1 &
+
+          for i in $(seq 1 90); do
+            if curl -fsS localhost:8889 >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          set +e
+          curl -fsS localhost:8889/LoadFolder \
+            -X POST \
+            --data-urlencode "path=$PWD/game"
+
+          curl -fsS localhost:8889/Export/UnityProject \
+            -X POST \
+            --data-urlencode "path=$PWD/export" \
+            --data-urlencode "createSubfolder=false"
+          set -e
+
+          for i in $(seq 1 240); do
+            if grep -q 'Finished post-export' \
+              logs/assetripper2_internal.log 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ ! -d export/ExportedProject/Assets ]; then
+            echo "::warning::2e export échoué, retour à l'export APK seul"
+            rm -rf export
+            mv export_apk_only export
+            exit 0
+          fi
+
+          echo "=== Diagnostic 2e export ==="
+          echo "Fichiers Assets : $(find export/ExportedProject/Assets -type f | wc -l)"
+          echo "Textures        : $(find export/ExportedProject/Assets \( -name '*.png' -o -name '*.jpg' -o -name '*.tga' \) | wc -l)"
+          echo "Prefabs         : $(find export/ExportedProject/Assets -name '*.prefab' | wc -l)"
+          echo "Meta avec assetBundleName : $(grep -rlE 'assetBundleName: [^ ]' export/ExportedProject/Assets --include=*.meta | wc -l)"
+          echo ".bytes présents : $(ls export/ExportedProject/Assets/Resources/assetbundles/*.bytes 2>/dev/null | wc -l)"
+
+          # Sécurité : si des .bytes manquent, les recopier depuis le 1er export
+          mkdir -p export/ExportedProject/Assets/Resources/assetbundles
+          for f in export_apk_only/ExportedProject/Assets/Resources/assetbundles/*; do
+            [ -e "$f" ] || continue
+            [ -e "export/ExportedProject/Assets/Resources/assetbundles/$(basename "$f")" ] ||
+              cp "$f" export/ExportedProject/Assets/Resources/assetbundles/
+          done
+
+          rm -rf export_apk_only
+
+      - name: Créer archive Unity
+        run: |
+          cd export
+          zip -qr ../export.zip .
+          ls -lh ../export.zip
+
+      - name: Upload Unity export
+        uses: actions/upload-artifact@v4
+        with:
+          name: unity-export
+          path: export.zip
+          retention-days: 7
+
+      - name: Envoyer l'export sur gofile (lien de téléchargement rapide)
+        shell: bash
+        run: |
+          # Le shell GitHub est lancé avec -e : on le désactive, un échec gofile
+          # ne doit pas faire échouer le run (l'artifact unity-export existe déjà).
+          set +e
+
+          ls -lh export.zip
+
+          upload() {
+            curl -sS --fail-with-body --retry 3 --retry-delay 5 -m 7200 \
+              -F "file=@export.zip" "$1"
+          }
+
+          RESP=$(upload "https://upload.gofile.io/uploadfile")
+          echo "Réponse gofile : $(echo "$RESP" | head -c 600)"
+          LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null)
+
+          if [ -z "$LINK" ]; then
+            echo "Premier essai sans lien, recherche d'un serveur gofile..."
+            SRV=$(curl -sS https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty' 2>/dev/null)
+            echo "Serveur : $SRV"
+            if [ -n "$SRV" ]; then
+              RESP=$(upload "https://${SRV}.gofile.io/uploadfile")
+              echo "Réponse gofile : $(echo "$RESP" | head -c 600)"
+              LINK=$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null)
+            fi
+          fi
+
+          if [ -z "$LINK" ]; then
+            echo "::warning::Upload gofile échoué : utilise l'artifact unity-export du run"
+            exit 0
+          fi
+
+          echo "=============================="
+          echo "LIEN GOFILE : $LINK"
+          echo "=============================="
+          echo "::notice title=Lien gofile::$LINK"
+          {
+            echo "## Lien gofile (projet Unity exporté)"
+            echo ""
+            echo "$LINK"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs AssetRipper
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-rip
+          path: logs/
+          if-no-files-found: warn
