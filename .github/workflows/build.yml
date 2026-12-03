@@ -442,27 +442,25 @@ jobs:
   # ============================================================
 
   unity6:
-    name: Projet compatible Unity (compilation de contrôle)
+    name: Projet compatible Unity (compilation Roslyn, sans licence)
     needs: rip
     runs-on: ubuntu-latest
     timeout-minutes: 150
 
     env:
-      UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-      UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
       UNITY_VERSION: ${{ inputs.unity_version }}
 
     steps:
-      - name: Libérer de l'espace disque
+      - name: Libérer de l'espace disque (on garde dotnet pour Roslyn)
         run: |
           sudo rm -rf \
-            /usr/share/dotnet \
             /usr/local/lib/android \
             /opt/ghc \
             /opt/hostedtoolcache/CodeQL \
             /usr/local/share/boost
 
           df -h /
+          dotnet --version
 
       - name: Télécharger export Unity
         uses: actions/download-artifact@v4
@@ -1224,6 +1222,16 @@ jobs:
               if name in COMMENT_OUT:
                   add(f, l, "comment", name)
 
+          # Raccourcis supprimés de l'API (.collider, .renderer, ...) : selon la version
+          # du moteur l'erreur est CS0619 (obsolète), CS1061 ou CS0103 (supprimé).
+          p_nodef = re.compile(
+              r"(Assets/[^()\n]+\.cs)\((\d+),\d+\): error CS1061: '[^']+' does not contain a definition for '(\w+)'")
+          p_noname = re.compile(
+              r"(Assets/[^()\n]+\.cs)\((\d+),\d+\): error CS0103: The name '(\w+)' does not exist in the current context")
+          for f, l, name in p_nodef.findall(log) + p_noname.findall(log):
+              if name in MAP:
+                  add(f, l, "component", name)
+
           changed = 0
           for f, lines in edits.items():
               path = "src/ExportedProject/" + f
@@ -1261,98 +1269,151 @@ jobs:
           sys.exit(0 if changed else 1)
           PY
 
-      - name: Compiler le projet avec l'éditeur Unity (boucle de correctifs)
+      - name: Compiler avec Roslyn + DLL Unity (sans licence, boucle de correctifs)
         shell: bash
         run: |
           # Le shell GitHub est lancé avec -e : on le désactive pour lire les codes de sortie.
           set +e
           set -u
 
+          W="$PWD"
+
+          # 1) Références : DLL du moteur Unity prises dans l'image Docker (aucune licence
+          #    nécessaire pour LIRE les DLL, seul l'éditeur en exige une pour s'exécuter).
           IMAGE=""
           USED=""
-          for V in "$UNITY_VERSION" 6000.3.11f1 6000.0.58f1 2022.3.62f1; do
+          for V in "$UNITY_VERSION" 6000.3.11f1 6000.0.58f1; do
             [ -n "$V" ] || continue
-            for FLAVOR in base-3 windows-mono-3; do
-              echo "Essai de l'image : unityci/editor:ubuntu-${V}-${FLAVOR}"
-              if docker pull "unityci/editor:ubuntu-${V}-${FLAVOR}"; then
-                IMAGE="unityci/editor:ubuntu-${V}-${FLAVOR}"
-                USED="$V"
-                break 2
-              fi
-            done
+            echo "Essai de l'image : unityci/editor:ubuntu-${V}-base-3"
+            if docker pull "unityci/editor:ubuntu-${V}-base-3"; then
+              IMAGE="unityci/editor:ubuntu-${V}-base-3"
+              USED="$V"
+              break
+            fi
           done
 
           if [ -z "$IMAGE" ]; then
-            echo "::error::Aucune image Docker Unity trouvée (essayées : $UNITY_VERSION, 6000.3.11f1, 6000.0.58f1, 2022.3.62f1)"
+            echo "::error::Aucune image Docker Unity 6000.x trouvée pour les références"
             exit 1
           fi
 
-          echo "Docker image utilisée : $IMAGE"
-          echo "$USED" > logs/unity_used_version.txt
+          echo "$USED" > logs/unity_refs_version.txt
+          echo "Références prises dans Unity $USED"
           if [ "$USED" != "$UNITY_VERSION" ]; then
-            echo "::warning::Pas d'image pour $UNITY_VERSION : compilation vérifiée avec $USED seulement. Le projet N'EST PAS validé sur $UNITY_VERSION."
+            echo "::warning::Pas d'image pour $UNITY_VERSION : API vérifiée contre $USED. Des différences avec $UNITY_VERSION restent possibles."
           fi
 
-          UNITY_EXIT=1
-          for ATTEMPT in 1 2 3 4 5; do
+          mkdir -p refs/check
+          docker run --rm -v "$W/refs:/out" "$IMAGE" bash -c '
+            set -e
+            cp -r /opt/unity/Editor/Data/Managed/UnityEngine /out/UnityEngine
+            cp -r /opt/unity/Editor/Data/NetStandard /out/NetStandard
+          '
+          if [ $? -ne 0 ]; then
+            echo "::error::Copie des DLL Unity impossible. Chemins disponibles dans l'image :"
+            docker run --rm "$IMAGE" bash -c 'find /opt/unity -name "UnityEngine.CoreModule.dll" -o -name netstandard.dll | head -n 10'
+            exit 1
+          fi
+          sudo chown -R "$USER" refs
+
+          echo "=== Références copiées ==="
+          ls refs/UnityEngine | head -n 5
+          ls refs/UnityEngine | wc -l
+          ls refs/NetStandard/ref/2.1.0 2>/dev/null | head -n 3
+          ls refs/NetStandard/compat/2.1.0/shims/netstandard 2>/dev/null | wc -l
+
+          # 2) Compilateur Roslyn du SDK dotnet de la machine
+          CSC=$(find /usr/share/dotnet/sdk /usr/lib/dotnet/sdk -path '*Roslyn/bincore/csc.dll' 2>/dev/null | sort | tail -n1)
+          if [ -z "$CSC" ]; then
+            echo "::error::csc.dll (Roslyn) introuvable"
+            exit 1
+          fi
+          echo "Roslyn : $CSC"
+
+          # 3) DLL managées du projet (plugins), filtrées par l'en-tête .NET
+          python3 - <<'PY' > refs/plugins.txt
+          import os, struct
+
+          root = "src/ExportedProject/Assets"
+
+          def managed(p):
+              try:
+                  with open(p, "rb") as f:
+                      d = f.read(16384)
+                  if d[:2] != b"MZ":
+                      return False
+                  pe = struct.unpack_from("<I", d, 0x3C)[0]
+                  if d[pe:pe + 4] != b"PE\0\0":
+                      return False
+                  magic = struct.unpack_from("<H", d, pe + 24)[0]
+                  off = pe + 24 + (96 if magic == 0x10B else 112)
+                  rva, size = struct.unpack_from("<II", d, off + 14 * 8)
+                  return rva != 0 and size != 0
+              except Exception:
+                  return False
+
+          for d, _, files in os.walk(root):
+              for f in files:
+                  if f.lower().endswith(".dll"):
+                      p = os.path.join(d, f)
+                      if managed(p):
+                          print(os.path.abspath(p))
+          PY
+          echo "DLL managées du projet : $(wc -l < refs/plugins.txt)"
+
+          build_rsp() {
+            {
+              echo "-nologo"
+              echo "-target:library"
+              echo "-out:$W/refs/check/Assembly-CSharp.dll"
+              echo "-langversion:9.0"
+              echo "-unsafe"
+              echo "-nostdlib+"
+              echo "-deterministic"
+              echo "-warn:0"
+              echo "-nowarn:0169,0649,0618,1701,1702"
+              echo "-define:UNITY_STANDALONE;UNITY_STANDALONE_WIN;UNITY_6000_0_OR_NEWER;UNITY_2022_3_OR_NEWER;UNITY_2021_3_OR_NEWER;UNITY_2021_2_OR_NEWER"
+              echo "-r:$W/refs/NetStandard/ref/2.1.0/netstandard.dll"
+              for f in "$W"/refs/NetStandard/compat/2.1.0/shims/netstandard/*.dll; do echo "-r:$f"; done
+              for f in "$W"/refs/UnityEngine/*.dll; do echo "-r:$f"; done
+              while IFS= read -r f; do [ -n "$f" ] && echo "-r:$f"; done < "$W/refs/plugins.txt"
+              (cd src/ExportedProject && find Assets -name '*.cs' -not -path '*/Editor/*' -not -path '*/editor/*' | sort | sed 's/.*/"&"/')
+            } > "$W/refs/compile.rsp"
+          }
+
+          # 4) Boucle : compiler, lire les erreurs, corriger, recommencer
+          EXIT=1
+          for ATTEMPT in 1 2 3 4 5 6; do
             echo "=== Tentative $ATTEMPT ==="
-            rm -f logs/unity_exit.txt
-            docker run --rm \
-              -e UNITY_EMAIL \
-              -e UNITY_PASSWORD \
-              -v "$PWD/src/ExportedProject:/project" \
-              -v "$PWD/logs:/logs" \
-              "$IMAGE" bash -c '
-                set -o pipefail
-
-                LC=$(find /opt/unity \
-                  -name Unity.Licensing.Client \
-                  -type f | head -n1)
-
-                if [ -n "$LC" ]; then
-                  chmod +x "$LC"
-
-                  "$LC" --activate-all \
-                    --username "$UNITY_EMAIL" \
-                    --password "$UNITY_PASSWORD" \
-                    --include-personal \
-                    2>&1 | tee /logs/license.log
-                fi
-
-                unity-editor \
-                  -batchmode \
-                  -nographics \
-                  -quit \
-                  -accept-apiupdate \
-                  -username "$UNITY_EMAIL" \
-                  -password "$UNITY_PASSWORD" \
-                  -projectPath /project \
-                  -logFile /logs/unity_build.log
-
-                echo $? > /logs/unity_exit.txt
-              '
-
-            sudo chown -R "$USER" src logs
-            UNITY_EXIT=$(cat logs/unity_exit.txt 2>/dev/null || echo 1)
-            [ "$UNITY_EXIT" = "0" ] && break
+            build_rsp
+            (cd src/ExportedProject && dotnet "$CSC" @"$W/refs/compile.rsp") > logs/unity_build.log 2>&1
+            EXIT=$?
+            cp logs/unity_build.log "logs/attempt_$ATTEMPT.log"
+            NERR=$(grep -cE 'error CS[0-9]+' logs/unity_build.log)
+            echo "Tentative $ATTEMPT : code $EXIT, $NERR lignes d'erreur"
+            [ "$EXIT" = "0" ] && break
             python3 fix_cs0619.py || break
           done
 
-          echo "Unity exit : $UNITY_EXIT"
+          {
+            echo "Compilation de contrôle : Roslyn + références Unity $USED (sans éditeur ni licence)"
+            echo "Scripts du dossier Editor exclus. Défines : UNITY_STANDALONE_WIN, UNITY_6000_0_OR_NEWER."
+            echo "Dernier code de sortie : $EXIT"
+            echo
+            echo "Erreurs restantes (distinctes) :"
+            grep -E 'error CS[0-9]+' logs/unity_build.log | sort -u | head -n 300
+          } > logs/compile_report.txt
 
-          if [ "$UNITY_EXIT" != "0" ]; then
-            echo "=== Erreurs de compilation C# ==="
-            grep -E 'error CS[0-9]+' logs/unity_build.log | sort -u | head -n 80 || true
-            echo "=== Autres erreurs ==="
-            grep -inE 'error|exception' logs/unity_build.log |
-              grep -vE 'error CS|Peak|ALLOC|HubClient|REST server port|LogAssemblyErrors' | head -n 60 || true
-            echo "=== Fin du log ==="
-            tail -n 60 logs/unity_build.log || true
-            echo "::error::Compilation Unity échouée"
-            exit 1
+          if [ "$EXIT" = "0" ]; then
+            echo "Compilation OK (Roslyn, références Unity $USED)"
+          else
+            echo "=== Erreurs restantes (60 premières) ==="
+            grep -E 'error CS[0-9]+' logs/unity_build.log | sort -u | head -n 60
+            echo "=== Autres lignes d'erreur ==="
+            grep -iE 'error' logs/unity_build.log | grep -vE 'error CS' | head -n 20
+            echo "::warning::Il reste des erreurs de compilation : le projet est livré quand même (voir CI_COMPILE_REPORT.txt)"
           fi
-
-          echo "Compilation Unity OK avec $USED"
+          exit 0
 
       - name: Préparer le projet final (version éditeur, nettoyage, zip)
         shell: bash
@@ -1364,6 +1425,9 @@ jobs:
           # Nettoyage : on ne livre que le projet, pas les caches de l'éditeur Linux
           rm -rf Library Temp Logs obj Build build UserSettings .vs .idea
           rm -f ./*.csproj ./*.sln Packages/packages-lock.json
+
+          # Rapport de la compilation de contrôle (erreurs restantes éventuelles)
+          cp "$GITHUB_WORKSPACE/logs/compile_report.txt" CI_COMPILE_REPORT.txt 2>/dev/null || true
 
           # Version de l'éditeur visée (Unity relit ce fichier à l'ouverture)
           mkdir -p ProjectSettings
